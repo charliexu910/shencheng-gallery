@@ -41,13 +41,33 @@ for(let i=0;i<guides.length;i++){
  node.onclick=()=>lesson(guideRows.findIndex(o=>o.p===p));$('steps').append(node);
  guideRows.push({p,g,node});
 }
-let currentLesson=0;
+let currentLesson=0,lessonVisible=false,lessonGeneration=0,lessonFull=null,lessonResolved=false;
+const starter=$('starter');
+starter.loading='lazy';starter.decoding='async';
+function upgradeLesson(){
+ if(!lessonVisible||lessonFull||lessonResolved)return;
+ const selected=guideRows[currentLesson];if(!selected)return;
+ const key=lessonGeneration,hi=new Image();
+ lessonFull=hi;hi.decoding='async';hi.fetchPriority='low';
+ hi.onload=()=>{if(key===lessonGeneration){starter.src=pictureFor(selected.p);lessonFull=null;lessonResolved=true}};
+ hi.onerror=()=>{if(key===lessonGeneration)lessonFull=null};
+ hi.src=pictureFor(selected.p);
+}
+if('IntersectionObserver' in window){
+ const obs=new IntersectionObserver(entries=>{
+  lessonVisible=entries.some(e=>e.isIntersecting);if(lessonVisible)upgradeLesson();
+ },{rootMargin:'160px'});
+ obs.observe(starter);
+}else lessonVisible=true;
 function lesson(i){
  currentLesson=i;
  const selected=guideRows[i];if(!selected)return;
  const {p,g}=selected;
  guideRows.forEach((o,j)=>{o.node.classList.toggle('on',i===j);o.node.setAttribute('aria-pressed',i===j?'true':'false')});
- setIcon($('starter'),pictureFor(p),p.title);
+ ++lessonGeneration;lessonResolved=false;
+ if(lessonFull){lessonFull.onload=lessonFull.onerror=null;lessonFull.removeAttribute('src');lessonFull=null}
+ setIcon(starter,thumbFor(p),p.title);
+ upgradeLesson();
  $('step-note').replaceChildren(el('b','',g[2]),document.createTextNode(g[3]));
 }
 lesson(0);
@@ -121,11 +141,15 @@ function repaint(){
  $('zoomread').textContent=Math.round(zoom*100)+'%';pic.style.cursor=zoom>1?'grab':'zoom-in';
  $('minus').disabled=zoom<=1;$('plus').disabled=zoom>=6;
 }
-function fit(){
+function fit(preserve=false){
  if(!shown||!pic.naturalWidth)return;
  const factor=Math.min(frame.clientWidth/pic.naturalWidth,frame.clientHeight/pic.naturalHeight,shown.asset?2.3:3);
+ const oldW=w0,oldH=h0;
  w0=Math.floor(pic.naturalWidth*factor);h0=Math.floor(pic.naturalHeight*factor);
- pic.style.width=w0+'px';pic.style.height=h0+'px';zoom=1;dx=dy=0;repaint()
+ pic.style.width=w0+'px';pic.style.height=h0+'px';
+ if(preserve===true&&oldW&&oldH){dx*=w0/oldW;dy*=h0/oldH}
+ else{zoom=1;dx=dy=0}
+ repaint()
 }
 function magnify(f,x,y){
  const b=frame.getBoundingClientRect(),n=Math.max(1,Math.min(6,f));
@@ -142,7 +166,20 @@ function view(p,list){
  }else history.replaceState(history.state,'','#photo/'+encodeURIComponent(p.id));
  show(p);
 }
+let activeFull=null;
+function cancelViewerLoad(){
+ ++pending;
+ if(activeFull){activeFull.onload=activeFull.onerror=null;activeFull.removeAttribute('src');activeFull=null}
+}
+function prefetchNext(key,j){
+ const nextPhoto=queue[j+1],connection=navigator.connection;
+ if(!nextPhoto||connection?.saveData||/2g|3g/.test(connection?.effectiveType||''))return;
+ const job=()=>{if(key!==pending||!shown)return;const pre=new Image();pre.fetchPriority='low';pre.src=pictureFor(nextPhoto)};
+ if('requestIdleCallback' in window)window.requestIdleCallback(job);
+ else setTimeout(job,250);
+}
 function show(p){
+ cancelViewerLoad();
  shown=p;const j=queue.indexOf(p);
  down.clear();swipe=null;zoom=1;dx=dy=0;tapTime=0;
  if(!box.hasAttribute('open')){
@@ -158,13 +195,38 @@ function show(p){
    const n=el('button','',t.title);n.onclick=()=>view(t,queue.includes(t)?queue:items.filter(o=>o.kind===t.kind));$('related').append(n);
  }
  $('related').hidden=!$('related').childNodes.length;
- $('raw').href=pictureFor(p);$('loadstate').textContent='载入高清图…';pic.style.visibility='hidden';pic.classList.toggle('square',!!p.asset);pic.alt=p.title;
- const key=++pending;
- pic.onload=()=>{if(key!==pending)return;fit();$('loadstate').textContent='';pic.style.visibility='visible'};
- pic.onerror=()=>{if(key===pending)$('loadstate').textContent='图片未能载入，请点原图重试。'};
- pic.src=pictureFor(p);
- if(pic.complete&&pic.naturalWidth)pic.onload();
- if(queue[j+1]&&!navigator.connection?.saveData){const pre=new Image();pre.src=pictureFor(queue[j+1]);}
+ const full=pictureFor(p),thumb=thumbFor(p),key=pending,status=$('loadstate');
+ status.style.cssText='';
+ $('raw').href=full;status.textContent='载入高清图…';pic.style.visibility='hidden';pic.classList.toggle('square',!!p.asset);pic.alt=p.title;
+ pic.decoding='async';pic.fetchPriority='high';
+ let previewReady=false,fullFailed=false;
+ function display(url,isFull){
+  if(key!==pending)return;
+  let displayed=false;
+  const loaded=()=>{
+   if(key!==pending||displayed)return;displayed=true;
+   fit(isFull&&previewReady);pic.style.visibility='visible';
+   if(isFull){status.textContent='';prefetchNext(key,j)}
+   else{previewReady=true;status.style.cssText='top:auto;bottom:12px;transform:translateX(-50%);font-size:.85rem;background:#102b32dc;color:white;padding:5px 10px;border-radius:6px;white-space:nowrap';status.textContent=fullFailed?'高清图未能载入，当前为预览。':'高清图加载中…'}
+  };
+  pic.onload=loaded;
+  pic.onerror=()=>{
+   if(key!==pending)return;
+   if(isFull){fullFailed=true;if(thumb!==full)display(thumb,false);else $('loadstate').textContent='图片未能载入，请点原图重试。'}
+   else if(fullFailed)$('loadstate').textContent='图片未能载入，请点原图重试。';
+  };
+  pic.src=url;
+  if(pic.complete&&pic.naturalWidth)loaded();
+ }
+ if(thumb===full){display(full,true)}
+ else{
+  // A cached thumbnail is visible immediately; the full image loads separately.
+  display(thumb,false);
+  const hi=new Image();activeFull=hi;hi.decoding='async';hi.fetchPriority='high';
+  hi.onload=()=>{if(key!==pending)return;activeFull=null;display(full,true)};
+  hi.onerror=()=>{if(key!==pending)return;activeFull=null;fullFailed=true;$('loadstate').textContent=previewReady?'高清图未能载入，当前为预览。':'图片未能载入，请点原图重试。'};
+  hi.src=full;
+ }
  document.title=p.title+' · 申城商路';
 }
 function closePhoto(){
@@ -172,6 +234,7 @@ function closePhoto(){
  if(history.state?.scPhoto)history.back();else go(shown.kind);
 }
 function dismiss(){
+ cancelViewerLoad();
  shown=null;down.clear();document.body.classList.remove('browsing');
  if(box.close)box.close();else box.removeAttribute('open');
  if(topics[mode])render();
